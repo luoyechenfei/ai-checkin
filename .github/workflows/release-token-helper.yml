@@ -1,0 +1,55 @@
+name: Release Token Helper
+
+on:
+  push:
+    tags: ["v*.*.*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "要发布的标签，例如 v1.0.5"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve tag
+        id: t
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "tag=${{ inputs.tag }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.t.outputs.tag }}
+        run: |
+          ZIP="token-helper/dist/AI-Token-Helper-${TAG}.zip"
+          NOTES="token-helper/dist/release-notes/${TAG}.md"
+          if [ ! -f "$ZIP" ]; then
+            echo "未找到发布包：$ZIP"
+            exit 1
+          fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG 已存在，改为上传/覆盖附件"
+            gh release upload "$TAG" "${ZIP}#AI-Token-Helper-${TAG}.zip" --clobber
+            exit 0
+          fi
+          ARGS=( "$TAG" "${ZIP}#AI-Token-Helper-${TAG}.zip" --title "AI Token 小助手 ${TAG}" )
+          if [ -f "$NOTES" ]; then
+            ARGS+=( --notes-file "$NOTES" )
+          else
+            ARGS+=( --generate-notes )
+          fi
+          gh release create "${ARGS[@]}"
