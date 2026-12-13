@@ -1113,7 +1113,8 @@ const REGISTRY = {
       const msg = json.message || json.msg || '';
       if (json.success === true) {
         // 实测：5000 额度 = 1 灵石（免费版每日签到 500000 额度 = 100 灵石）
-        const reward = toNumber(json.data && json.data.today_total_reward) || 0;
+        const d = json.data || {};
+        const reward = toNumber(d.today_total_reward) || toNumber(d.today_reward) || 0;
         const points = reward ? Math.round((reward / 5e3) * 100) / 100 : null;
         return {
           success: true,
@@ -1138,9 +1139,9 @@ const REGISTRY = {
       }
       const data = (json && json.data) || {};
       // 实测：5000 额度 = 1 灵石（免费版每日签到 500000 额度 = 100 灵石）
-      const reward = toNumber(data.today_total_reward) || 0;
+      const reward = toNumber(data.today_total_reward) || toNumber(data.today_reward) || 0;
       return {
-        checked: data.checked_in_today === true,
+        checked: data.checked_in_today === true || data.checked_in_today === 'true' || data.checked_in_today === 1,
         credits: reward ? Math.round((reward / 5e3) * 100) / 100 : 0,
         cycleDay: toNumber(data.cycle_day) || 0,
         canSign: data.can_sign === true,
@@ -1222,13 +1223,13 @@ async function runCheckin(account, trigger) {
     inFlight.delete(account.id);
   }
 
-  // 部分平台的领取接口不返回积分，签到成功后用状态接口补全当日积分。
+  // 部分平台的领取接口不返回积分，签到后用状态接口补全当日积分（已签到时也查，便于回填当天灵石）。
   // Trae 的领取返回码可能误报，无论是否提示已签到，都必须由状态接口确认。
   if (result.success && adapter.pointsFromStatus &&
       typeof adapter.buildStatusRequest === 'function' &&
       typeof adapter.parseStatusResponse === 'function' &&
       (account.platform === 'trae' ||
-       (!result.alreadyCheckedIn && !(typeof result.points === 'number' && result.points > 0)))) {
+       (!(typeof result.points === 'number' && result.points > 0)))) {
     try {
       const sreq = adapter.buildStatusRequest(cred);
       const sres = await httpRequest(sreq, 10000, adapter.waf === true);
@@ -1251,6 +1252,14 @@ async function runCheckin(account, trigger) {
       } else if (p > 0) {
         result.points = p;
         result.message = `${result.message}，获得 ${p} 积分`;
+      } else if (st.error) {
+        // 非 Trae 平台：积分补全失败时把原因写进日志，避免静默丢分
+        result.points = 0;
+        result.message = `${result.message}（积分查询失败：${st.error}）`;
+      } else if (account.platform === 'aipy') {
+        // AiPy 签到必发灵石，状态接口却查不到奖励时在日志里标注，便于定位字段变化
+        result.points = 0;
+        result.message = `${result.message}（状态接口未返回今日奖励）`;
       }
     } catch (e) {
       if (account.platform === 'trae') {
