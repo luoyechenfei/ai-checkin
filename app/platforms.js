@@ -107,6 +107,173 @@ async function aipyRefreshToken(refreshTokenStr) {
   };
 }
 
+// ---------- 加速乐（Jiasule）人机校验 ----------
+// 部分平台（AiPy Pro）的签到接口被人机校验（WAF）保护，会返回 HTTP 521 的挑战页。
+// 按 host 缓存校验 cookie，命中挑战时离线求解后重放原请求：
+//   第 1 轮：纯字符串/算术拼接，直接求值得到 __jsl_clearance_s；
+//   第 2 轮：混淆脚本末尾 go({bts,chars,ct,ha,tn,vt})，用对应哈希算法暴力匹配 2 个字符。
+// 只做离线计算，不执行远程脚本。
+const wafJars = new Map(); // host -> { cookies: Map, clearanceExpiresAt: number }
+
+function wafJar(host) {
+  let jar = wafJars.get(host);
+  if (!jar) {
+    jar = { cookies: new Map(), clearanceExpiresAt: 0 };
+    wafJars.set(host, jar);
+  }
+  return jar;
+}
+function wafSetCookieLine(jar, line) {
+  const parts = String(line).split(';');
+  const first = parts.shift();
+  const i = first.indexOf('=');
+  if (i <= 0) return;
+  const name = first.slice(0, i).trim();
+  jar.cookies.set(name, first.slice(i + 1).trim());
+  if (name === '__jsl_clearance_s') {
+    let ttl = 0;
+    for (const p of parts) {
+      const eq = p.indexOf('=');
+      if (eq < 0) continue;
+      const key = p.slice(0, eq).trim().toLowerCase();
+      const val = p.slice(eq + 1).trim();
+      if (key === 'max-age' && /^\d+$/.test(val)) ttl = Number(val);
+      else if (key === 'expires') {
+        const t = Date.parse(val);
+        if (!isNaN(t)) ttl = Math.round((t - Date.now()) / 1000);
+      }
+    }
+    if (ttl > 0) jar.clearanceExpiresAt = Date.now() + ttl * 1000;
+  }
+}
+function wafStoreResponseCookies(jar, res) {
+  const list = typeof res.headers.getSetCookie === 'function'
+    ? res.headers.getSetCookie()
+    : [res.headers.get('set-cookie')].filter(Boolean);
+  for (const line of list) {
+    // 合并的 Set-Cookie 可能含多个（按 ", name=" 拆分）
+    for (const one of String(line).split(/,(?=\s*[^;,=\s]+=)/)) wafSetCookieLine(jar, one);
+  }
+}
+function wafCookieHeader(jar) {
+  const out = [];
+  const expired = jar.clearanceExpiresAt > 0 && jar.clearanceExpiresAt < Date.now();
+  for (const [name, value] of jar.cookies) {
+    if (name === '__jsl_clearance_s' && expired) continue;
+    out.push(`${name}=${value}`);
+  }
+  return out.join('; ');
+}
+function isWafChallenge(body) {
+  return typeof body === 'string' && body.length < 200000 &&
+    /<script[\s>]/i.test(body) && /__jsl_clearance_s|document\.cookie/.test(body);
+}
+// 第 1 轮：document.cookie=('_')+... 纯算术表达式，白名单校验后求值
+function solveJslArithmetic(script) {
+  const m = script.match(/document\.cookie\s*=\s*([\s\S]*?);\s*location\.href/);
+  if (!m) return null;
+  const expr = m[1];
+  const bare = expr.replace(/'[^']*'/g, '')
+    .replace(/\btrue\b/g, '1').replace(/\bfalse\b/g, '0')
+    .replace(/\bnull\b/g, '0').replace(/\bundefined\b/g, '0');
+  if (!/^[0-9+\-~!^&()[\]{}|.<>/*\s]+$/.test(bare)) return null;
+  let value;
+  try { value = String(Function('"use strict";return (' + expr + ')')()); } catch (e) { return null; }
+  const first = value.split(';')[0];
+  const eq = first.indexOf('=');
+  if (eq <= 0) return null;
+  let ttl = 3600;
+  const mm = value.match(/max-age\s*=\s*(\d+)/i);
+  if (mm) ttl = Number(mm[1]);
+  return { name: first.slice(0, eq).trim(), value: first.slice(eq + 1).trim(), ttl };
+}
+// 从脚本末尾取出 go({...}) 的参数（括号配对截取，避免贪婪匹配）
+function extractJslGoArgs(script) {
+  const start = script.lastIndexOf('go(');
+  if (start < 0) return null;
+  let depth = 0, inStr = false, quote = '', i = start + 3;
+  for (; i < script.length; i++) {
+    const ch = script[i];
+    if (inStr) {
+      if (ch === '\\') { i++; continue; }
+      if (ch === quote) inStr = false;
+      continue;
+    }
+    if (ch === '"' || ch === "'") { inStr = true; quote = ch; continue; }
+    if (ch === '(' || ch === '{' || ch === '[') depth++;
+    else if (ch === ')' || ch === '}' || ch === ']') {
+      if (depth === 0) break;
+      depth--;
+    }
+  }
+  try { return JSON.parse(script.slice(start + 3, i).trim()); } catch (e) { return null; }
+}
+// 第 2 轮：枚举 2 个字符，使 hash(bts[0]+c1+c2+bts[1]) === ct
+function solveJslHash(args) {
+  if (!args || !Array.isArray(args.bts) || args.bts.length < 2 ||
+      typeof args.chars !== 'string' || !args.ct) return null;
+  const algo = /sha1/i.test(args.ha) ? 'sha1' : /sha256/i.test(args.ha) ? 'sha256' : 'md5';
+  const chars = args.chars;
+  for (let i = 0; i < chars.length; i++) {
+    for (let j = 0; j < chars.length; j++) {
+      const v = args.bts[0] + chars[i] + chars[j] + args.bts[1];
+      if (crypto.createHash(algo).update(v).digest('hex') === String(args.ct)) {
+        const ttl = Number(args.vt) || 3600;
+        return { name: args.tn || '__jsl_clearance_s', value: v, ttl };
+      }
+    }
+  }
+  return null;
+}
+function solveWafChallenge(body) {
+  const m = String(body).match(/<script[^>]*>([\s\S]*?)<\/script>/i);
+  const script = m ? m[1] : String(body);
+  if (/location\.href\s*=\s*location\.pathname/.test(script) && /document\.cookie\s*=/.test(script)) {
+    return solveJslArithmetic(script);
+  }
+  return solveJslHash(extractJslGoArgs(script));
+}
+// 带人机校验处理的 fetch：命中挑战时离线求解并重放，返回 { status, body }
+async function wafFetch(url, options = {}) {
+  const u = new URL(url);
+  if (u.protocol !== 'https:') throw new Error('人机校验仅支持 https 接口');
+  const jar = wafJar(u.host);
+  const method = (options.method || 'GET').toUpperCase();
+  const timeout = options.timeout || 20000;
+  for (let round = 0; round < 6; round++) {
+    const headers = { ...(options.headers || {}) };
+    const extra = wafCookieHeader(jar);
+    if (extra) headers['Cookie'] = headers['Cookie'] ? `${headers['Cookie']}; ${extra}` : extra;
+    const res = await fetch(url, {
+      method,
+      headers,
+      body: method === 'GET' || method === 'HEAD' ? undefined : options.body,
+      redirect: 'manual',
+      signal: AbortSignal.timeout(timeout)
+    });
+    wafStoreResponseCookies(jar, res);
+    const body = await res.text();
+    if (res.status !== 521 && !isWafChallenge(body)) return { status: res.status, body };
+    const solved = solveWafChallenge(body);
+    if (!solved || !solved.value) return { status: res.status, body };
+    jar.cookies.set(solved.name, solved.value);
+    jar.clearanceExpiresAt = Date.now() + (solved.ttl || 3600) * 1000;
+  }
+  throw new Error('人机校验求解超过最大轮数');
+}
+// 统一请求出口：adapter.waf 为真时走人机校验流程
+async function httpRequest(req, timeout, waf) {
+  if (waf) return wafFetch(req.url, { method: req.method, headers: req.headers, body: req.body, timeout });
+  const res = await fetch(req.url, {
+    method: req.method,
+    headers: req.headers,
+    body: req.body,
+    redirect: 'follow',
+    signal: AbortSignal.timeout(timeout)
+  });
+  return { status: res.status, body: await res.text() };
+}
+
 // 生成 Trae 设备：16 位数字 device_id、32 位 hex machine_id、ECDSA P-256 密钥对
 function traeGenDevice() {
   const deviceId = Array.from({ length: 16 }, (_, i) =>
@@ -368,7 +535,7 @@ const REGISTRY = {
     desc: 'Trae AI IDE（字节跳动）',
     help: '推荐使用下方「OAuth 扫码授权（自动续期）」：系统生成 Trae 授权链接，扫码登录后把浏览器地址栏中无法打开的回调链接粘贴回来，系统自动保存 Token 与 Refresh Token，并在到期前自动续期，无需手动更新。也可手动填写 JWT Token（手动方式有效期约 12 小时，到期需重新获取）。',
     fields: [
-      { key: 'token', label: 'JWT Token', type: 'textarea', required: true, placeholder: '优先使用上方 OAuth 自动授权；此处也可手动粘贴 Cloud-IDE-JWT Token' },
+      { key: 'token', label: 'JWT Token / 完整签到凭据 JSON', type: 'textarea', required: true, placeholder: '粘贴小助手复制的完整签到凭据 JSON（推荐，含设备 ID）；也可填写 JWT Token 并单独填写设备 ID' },
       { key: 'device_id', label: '设备 ID（可选）', type: 'text', required: false, placeholder: '设备 ID，部分接口可能需要' },
       { key: 'region', label: '用户区域（可选）', type: 'text', required: false, placeholder: '如 CN，部分接口可能需要' }
     ],
@@ -386,7 +553,22 @@ const REGISTRY = {
     statusUrl: 'https://api.trae.cn/trae/api/v2/ug/checkin_credits/status',
     // 领取接口不返回积分，签到成功后需再查状态接口获取当日积分
     pointsFromStatus: true,
+    // 小助手可将 Token 与签到必需的设备 ID 打包在同一个输入框中
+    normalizeCredentials(cred) {
+      const raw = String((cred && cred.token) || '').trim();
+      if (raw.startsWith('{')) {
+        try {
+          const j = JSON.parse(raw);
+          if (j.token) cred.token = String(j.token).trim();
+          if (j.device_id) cred.device_id = String(j.device_id).trim();
+        } catch (e) { /* 非有效 JSON 时按普通 Token 处理，后续会提示缺少设备 ID */ }
+      }
+      return cred;
+    },
     buildRequest(cred) {
+      if (!cred.device_id) {
+        throw new Error('Trae 签到需要设备 ID，请粘贴小助手复制的完整签到凭据 JSON，或单独填写设备 ID');
+      }
       const headers = { 'User-Agent': UA, 'Content-Type': 'application/json', 'Origin': 'https://www.trae.cn', 'Referer': 'https://www.trae.cn/' };
       if (cred.token) headers['Authorization'] = `Cloud-IDE-JWT ${cred.token}`;
       if (cred.device_id) headers['x-device-id'] = cred.device_id;
@@ -402,7 +584,7 @@ const REGISTRY = {
       if (cred.machine_id) headers['x-machine-id'] = cred.machine_id;
       if (cred.uid) headers['x-uid'] = cred.uid;
       if (cred.region) headers['X-User-Region'] = cred.region;
-      return { url: this.statusUrl, method: 'POST', headers, body: '{}' };
+      return { url: this.statusUrl, method: 'POST', headers, body: '{"req_source":1}' };
     },
     // ---------- OAuth 自动续期 ----------
     // 生成设备并构造扫码授权 URL（callback 仅用于展示，实际走粘贴兜底）
@@ -447,15 +629,23 @@ const REGISTRY = {
       try { json = JSON.parse(body); } catch (e) { /* 非 JSON */ }
       if (json && typeof json === 'object') {
         const code = json.code;
+        // 官方错误码：1001 认证错误 / 1002 鉴权失败 / 4010 风险账号自动登出，均需重新登录
+        if (['1001', '1002', '4010'].includes(String(code))) {
+          const reason = String(code) === '4010' ? '账号被判定风险已自动登出' : '登录凭证已失效';
+          return { success: false, authExpired: true, message: `Trae ${reason}（code=${code}），请重新扫码授权` };
+        }
         const checkedIn = json.checked_in === true || json.checked_in === 'true';
         // 仅取基础积分 credits；extra_credits 为抽奖/活动展示值，非实际到账积分
         const credits = toNumber(json.credits) || toNumber(json.data?.credits) || 0;
         if (code === 0 || checkedIn) {
           return { success: true, points: credits, message: withPoints('签到成功', credits) };
         }
-        if (code === 9095 || code === 9004) {
-          // 9004/9095：本设备当日已签过，视为今日已完成（不计为失败）
-          return { success: true, alreadyCheckedIn: true, message: '今日已签到' };
+        if (code === 9004) {
+          return { success: false, message: json.message || json.msg || '签到参数错误(code=9004)，请检查设备 ID' };
+        }
+        if (code === 9095) {
+          // 9095 可能只是本设备其它账号已签到，必须用状态接口核验当前账号
+          return { success: true, alreadyCheckedIn: true, message: '领取接口返回本设备已签到' };
         }
         const msg = json.message || json.msg || '';
         return { success: false, message: msg || `签到失败(code=${code})` };
@@ -466,6 +656,9 @@ const REGISTRY = {
       if (status !== 200) return { checked: null, error: `HTTP ${status}` };
       let json = null;
       try { json = JSON.parse(body); } catch (e) { return { checked: null, error: '非 JSON 响应' }; }
+      if (['1001', '1002', '4010'].includes(String(json.code))) {
+        return { checked: null, error: `Trae 登录凭证已失效（code=${json.code}），请重新扫码授权`, authExpired: true };
+      }
       const checked = json.checked_in === true || json.checked_in === 'true';
       return {
         checked,
@@ -865,6 +1058,8 @@ const REGISTRY = {
     statusUrl: 'https://www.trustoken.cn/api/user/checkin/status',
     // 签到接口不返回奖励时，用状态接口补全当日灵石（由引擎写入签到记录）
     pointsFromStatus: true,
+    // 签到接口被人机校验（加速乐 WAF）保护，请求需先求解校验 cookie
+    waf: true,
     // 允许把客户端 meta 中的整段 JSON 直接粘贴到 Access Token 字段
     normalizeCredentials(cred) {
       const raw = String((cred && cred.access_token) || '').trim();
@@ -906,6 +1101,9 @@ const REGISTRY = {
     parseResponse(status, body) {
       if (status === 401 || status === 403) {
         return { success: false, authExpired: true, message: `授权已失效(HTTP ${status})，请重新登录授权` };
+      }
+      if (status === 521) {
+        return { success: false, message: '被人机校验拦截（HTTP 521），请稍后重试' };
       }
       let json = null;
       try { json = JSON.parse(body); } catch (e) { /* 非 JSON */ }
@@ -1001,6 +1199,7 @@ async function runCheckin(account, trigger) {
 
   const now = getNow();
   const cred = parseCredentials(account);
+  if (typeof adapter.normalizeCredentials === 'function') adapter.normalizeCredentials(cred);
   let result;
   try {
     // 支持自定义签到流程（如 Qoder 需要先获取活动列表再领取）
@@ -1014,15 +1213,8 @@ async function runCheckin(account, trigger) {
     } else {
       const req = adapter.buildRequest(cred);
       if (!/^https?:\/\//i.test(req.url)) throw new Error('无效的接口地址：' + req.url);
-      const res = await fetch(req.url, {
-        method: req.method,
-        headers: req.headers,
-        body: req.body,
-        redirect: 'follow',
-        signal: AbortSignal.timeout(20000)
-      });
-      const body = await res.text();
-      result = adapter.parseResponse(res.status, body, cred);
+      const res = await httpRequest(req, 20000, adapter.waf === true);
+      result = adapter.parseResponse(res.status, res.body, cred);
     }
   } catch (err) {
     result = { success: false, message: '请求异常：' + (err && err.message ? err.message : String(err)) };
@@ -1030,27 +1222,44 @@ async function runCheckin(account, trigger) {
     inFlight.delete(account.id);
   }
 
-  // 部分平台（如 Trae）的领取接口不返回积分：签到成功后用状态接口补全当日积分
-  if (result.success && !result.alreadyCheckedIn &&
-      !(typeof result.points === 'number' && result.points > 0) &&
-      adapter.pointsFromStatus && typeof adapter.buildStatusRequest === 'function' &&
-      typeof adapter.parseStatusResponse === 'function') {
+  // 部分平台的领取接口不返回积分，签到成功后用状态接口补全当日积分。
+  // Trae 的领取返回码可能误报，无论是否提示已签到，都必须由状态接口确认。
+  if (result.success && adapter.pointsFromStatus &&
+      typeof adapter.buildStatusRequest === 'function' &&
+      typeof adapter.parseStatusResponse === 'function' &&
+      (account.platform === 'trae' ||
+       (!result.alreadyCheckedIn && !(typeof result.points === 'number' && result.points > 0)))) {
     try {
       const sreq = adapter.buildStatusRequest(cred);
-      const sres = await fetch(sreq.url, {
-        method: sreq.method,
-        headers: sreq.headers,
-        body: sreq.body,
-        signal: AbortSignal.timeout(10000)
-      });
-      const st = adapter.parseStatusResponse(sres.status, await sres.text());
+      const sres = await httpRequest(sreq, 10000, adapter.waf === true);
+      const st = adapter.parseStatusResponse(sres.status, sres.body);
       // 仅取基础积分 credits；extra_credits 为抽奖/活动展示值，非实际到账积分
       const p = st.credits || 0;
-      if (p > 0) {
+      if (account.platform === 'trae') {
+        if (st.checked !== true) {
+          result.success = false;
+          result.points = 0;
+          result.message = st.error
+            ? `签到状态核验失败：${st.error}`
+            : '签到未完成：状态接口显示今日未签到';
+          // 状态接口判定凭证失效时，交由下方自动续期/失效登出流程处理
+          if (st.authExpired) result.authExpired = true;
+        } else {
+          result.points = p;
+          result.message = withPoints(result.alreadyCheckedIn ? '今日已签到' : '签到成功', p);
+        }
+      } else if (p > 0) {
         result.points = p;
         result.message = `${result.message}，获得 ${p} 积分`;
       }
-    } catch (e) { /* 积分补全失败不影响签到结果 */ }
+    } catch (e) {
+      if (account.platform === 'trae') {
+        result.success = false;
+        result.points = 0;
+        result.message = '签到状态核验失败：' + (e && e.message ? e.message : String(e));
+      }
+      // 其它平台积分补全失败不影响签到结果
+    }
   }
 
   // 授权失效时，若账号开启了自动续期且支持刷新，则先刷新 Token 再重试一次签到
@@ -1060,8 +1269,8 @@ async function runCheckin(account, trigger) {
       if (refreshed) {
         const newCred = parseCredentials(db.prepare('SELECT credentials FROM accounts WHERE id = ?').get(account.id));
         const req2 = adapter.buildRequest(newCred);
-        const res2 = await fetch(req2.url, { method: req2.method, headers: req2.headers, body: req2.body, redirect: 'follow', signal: AbortSignal.timeout(20000) });
-        result = adapter.parseResponse(res2.status, await res2.text(), newCred);
+        const res2 = await httpRequest(req2, 20000, adapter.waf === true);
+        result = adapter.parseResponse(res2.status, res2.body, newCred);
       }
     } catch (e) { /* 刷新失败，保持原 authExpired 结果 */ }
   }
