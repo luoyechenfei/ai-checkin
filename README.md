@@ -8,6 +8,8 @@
 >
 > - 支持 Trae / WorkBuddy / CodeBuddy / ZCode / Qoder / AiPy Pro 全部六个平台
 > - 打开对应平台页签，点击「获取 Token」即可自动读取 / 抓取本机登录凭据
+> - **Trae 使用扫码授权**：自动完成设备绑定，并内置在线校验；页签里的「验证能否签到」可直接确认 Token 是否有效、当天是否已签到
+> - Trae 的 Token 与 **设备 ID** 需来自同一次授权，小助手会同时显示并支持各自复制
 > - **自动复制到剪贴板**，直接粘贴到本站「平台账号」对应字段即可
 > - 全部操作在本机完成，不会上传任何数据
 >
@@ -170,6 +172,8 @@ IMAGE_TAG=1.4.0 docker compose up -d
 > - **远程/局域网部署**：授权后浏览器会跳到一个打不开的 localhost 地址，此时**复制浏览器地址栏的完整 URL**（含 `userJwt` 参数），粘贴回本系统的「解析回调」输入框，点击解析即可自动填充 Token 与 Refresh Token
 
 方式二：**手动粘贴 Token（有效期约 12 小时，到期需重新获取）**
+
+> **Trae 的 Token 与设备 ID 必须配对**：签到按设备号统计，Token 与设备号不一致时会提示「状态接口显示今日未签到」。用 [AI Token 小助手](https://github.com/luoyechenfei/ai-checkin/releases) 扫码授权时，请把同一次生成的 Token 与「设备 ID」一起填入；填好后可用小助手的「验证能否签到」确认。
 
 **Trae Token 获取步骤（已实测验证）**：
 
