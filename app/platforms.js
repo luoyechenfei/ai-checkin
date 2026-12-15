@@ -23,7 +23,6 @@ const TRAE_IDE_VERSION = '3.3.65';
 const TRAE_PLUGIN_VERSION = '2.3.24254';
 const TRAE_BRAND = 'ASUS TUF Gaming A15 FA507RM_FA507RM';
 const TRAE_DEVICE_EXCHANGE_PATH = '/trae/api/v3/oauth/ExchangeToken';
-const TRAE_CLOUDIDE_EXCHANGE_PATH = '/cloudide/api/v3/trae/oauth/ExchangeToken';
 
 function safeParseJSON(s) {
   if (s && typeof s === 'object') return s;
@@ -328,8 +327,9 @@ function traeParseCallback(callbackUrl) {
   if (!refreshToken) throw new Error('回调链接中未找到 Refresh Token，无法启用自动续期');
   return { token, refreshToken, expiresAt, uid, name };
 }
-// 设备绑定 ExchangeToken（主）：用 refresh_token 换新 Token，不消耗 refresh_token；
-// 失败时回退到 /cloudide/... ExchangeToken（会轮换 refresh_token）
+// 设备绑定 ExchangeToken：用 refresh_token 换新 Token，并绑定到当前设备。
+// 禁止回退到 /cloudide/... 接口——该接口返回的 Token 无设备绑定，签到会返回
+// 1001「not able to authenticate」。设备绑定失败时直接抛错，由调用方提示重新授权。
 async function traeExchangeToken(refreshToken, device, currentToken) {
   const clients = [
     { clientId: TRAE_SOLO_CLIENT_ID, platform: 'SOLO_PC', version: '0.1.64' },
@@ -382,32 +382,9 @@ async function traeExchangeToken(refreshToken, device, currentToken) {
       lastErr = new Error(`设备绑定续期失败(${as.platform})：HTTP ${res.status} ${text.slice(0, 200)}`);
     } catch (e) { lastErr = e; }
   }
-  // 回退：cloudide ExchangeToken
-  try {
-    const res = await fetch(TRAE_AUTH_HOST + TRAE_CLOUDIDE_EXCHANGE_PATH, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ClientID: TRAE_CLIENT_ID, RefreshToken: refreshToken, ClientSecret: '-', UserID: '' }),
-      signal: AbortSignal.timeout(20000)
-    });
-    const text = await res.text();
-    const r = (safeParseJSON(text).Result) || safeParseJSON(text).result || {};
-    const token = r.Token || r.token || '';
-    if (res.ok && token) {
-      return {
-        token,
-        refreshToken: r.RefreshToken || r.refreshToken || refreshToken,
-        expiresAt: traeWhenOf(r.TokenExpireAt || r.tokenExpireAt) || jwtExp(token)
-      };
-    }
-    const msg = text.slice(0, 200);
-    if ([400, 401, 403].includes(res.status) || /refresh|expired|invalid|not matched|revoked|unauthori/i.test(msg)) {
-      throw new Error('Refresh Token 已失效，请重新扫码授权');
-    }
-    throw new Error(`回退续期失败：HTTP ${res.status} ${msg}`);
-  } catch (e) {
-    throw lastErr || e;
-  }
+  // 所有设备绑定尝试均失败：不再回退到无设备绑定的 cloudide 接口，
+  // 直接抛出最后一次错误，由上层判定凭证失效并提示重新扫码授权。
+  throw lastErr || new Error('设备绑定续期失败');
 }
 
 
@@ -1327,7 +1304,7 @@ async function refreshAccountToken(account, silent = false) {
     return true;
   } catch (e) {
     if (!silent) {
-      const expired = /失效|expired|revoked|not matched/i.test(e.message || '');
+      const expired = /失效|expired|revoked|not matched|invalid|unauthori|refresh token/i.test(e.message || '');
       if (expired) {
         db.prepare(`UPDATE accounts SET status = 'expired' WHERE id = ?`).run(account.id);
         notify(account.user_id, 'session_expired',

@@ -2,42 +2,81 @@
 
 <div class="page-head">
   <h1>通知</h1>
-  <form method="post" action="/notifications/read-all" class="inline-form">
-    <button class="btn ghost sm" type="submit">全部标为已读</button>
-  </form>
+  <div class="head-actions">
+    <form method="post" action="/notifications/read-all" class="inline-form">
+      <button class="btn ghost sm" type="submit">全部标为已读</button>
+    </form>
+  </div>
 </div>
 
 <% if (list.length === 0) { %>
   <div class="card"><p class="empty">暂无通知</p></div>
-<% } %>
-
-<% list.forEach(n => { %>
-<div class="card notif-card <%= n.is_read ? '' : 'unread' %>">
-  <div class="notif-head">
-    <div>
-      <span class="chip <%= n.type === 'session_expired' || n.level === 'err' ? 'err' : (n.type === 'checkin_failed' || n.level === 'warn' ? 'warn' : 'info') %>">
-        <%= n.type === 'session_expired' ? '授权过期' : (n.type === 'checkin_failed' ? '签到失败' : (n.level === 'err' ? '紧急通知' : (n.level === 'warn' ? '重要通知' : '系统'))) %>
-      </span>
-      <strong><%= n.title %></strong>
-    </div>
-    <div class="notif-side">
-      <span class="muted small"><%= n.created_at %></span>
-      <% if (!n.is_read) { %>
-      <form method="post" action="/notifications/<%= n.id %>/read" class="inline-form">
-        <button class="btn ghost sm" type="submit">标为已读</button>
-      </form>
-      <% } %>
-      <% if (user.isAdmin) { %>
-      <form method="post" action="/admin/notifications/<%= n.id %>/delete" class="inline-form"
-            onsubmit="return confirm('确定删除这条通知吗？')">
-        <input type="hidden" name="from" value="list">
-        <button class="btn danger sm" type="submit">删除</button>
-      </form>
-      <% } %>
+<% } else { %>
+<form method="post" action="/notifications/delete" id="notifForm">
+  <div class="head-actions" style="justify-content:space-between;margin-bottom:12px;">
+    <label class="muted small chk-inline">
+      <input type="checkbox" id="checkAllNotif"> 全选
+      <span class="muted" id="selectedCount" style="margin-left:6px;">已选 0 条</span>
+    </label>
+    <div class="head-actions">
+      <span class="muted small">共 <%= list.length %> 条</span>
+      <button class="btn danger sm" type="submit" id="batchDelBtn" disabled
+              onclick="return confirm('确定删除选中的通知吗？')">批量删除</button>
     </div>
   </div>
-  <% if (n.content) { %><p class="notif-content"><%= n.content %></p><% } %>
-</div>
-<% }) %>
+
+  <% list.forEach(n => { %>
+  <div class="card notif-card <%= n.is_read ? '' : 'unread' %>">
+    <div class="notif-head">
+      <div style="display:flex;align-items:flex-start;gap:10px;">
+        <label class="chk" style="margin-top:2px;">
+          <input type="checkbox" name="ids" value="<%= n.id %>" class="row-check" aria-label="选择此通知">
+        </label>
+        <div>
+          <span class="chip <%= n.type === 'session_expired' || n.level === 'err' ? 'err' : (n.type === 'checkin_failed' || n.level === 'warn' ? 'warn' : 'info') %>">
+            <%= n.type === 'session_expired' ? '授权过期' : (n.type === 'checkin_failed' ? '签到失败' : (n.level === 'err' ? '紧急通知' : (n.level === 'warn' ? '重要通知' : '系统'))) %>
+          </span>
+          <strong><%= n.title %></strong>
+        </div>
+      </div>
+      <div class="notif-side">
+        <span class="muted small"><%= n.created_at %></span>
+        <% if (!n.is_read) { %>
+        <button class="btn ghost sm" type="submit" formaction="/notifications/<%= n.id %>/read">标为已读</button>
+        <% } %>
+        <button class="btn danger sm" type="submit" formaction="/notifications/<%= n.id %>/delete"
+                onclick="return confirm('确定删除这条通知吗？')">删除</button>
+      </div>
+    </div>
+    <% if (n.content) { %><p class="notif-content"><%= n.content %></p><% } %>
+  </div>
+  <% }) %>
+</form>
+<% } %>
+
+<script>
+  (function () {
+    var all = document.getElementById('checkAllNotif');
+    if (!all) return;
+    var boxes = Array.prototype.slice.call(document.querySelectorAll('.row-check'));
+    var count = document.getElementById('selectedCount');
+    var delBtn = document.getElementById('batchDelBtn');
+    function sync() {
+      var checked = boxes.filter(function (b) { return b.checked; }).length;
+      count.textContent = '已选 ' + checked + ' 条';
+      all.checked = boxes.length > 0 && checked === boxes.length;
+      all.indeterminate = checked > 0 && checked < boxes.length;
+      delBtn.disabled = checked === 0;
+    }
+    all.addEventListener('change', function () {
+      boxes.forEach(function (b) { b.checked = all.checked; });
+      sync();
+    });
+    boxes.forEach(function (b) {
+      b.addEventListener('change', sync);
+    });
+    sync();
+  })();
+</script>
 
 <%- include('partials/footer') %>

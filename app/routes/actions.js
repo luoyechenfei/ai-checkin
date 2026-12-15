@@ -345,21 +345,39 @@ async function traeResolveCallback(tempId, callbackUrl) {
     let token = parsed.token;
     let refreshToken = parsed.refreshToken;
     let expiresAt = parsed.expiresAt;
-    // 立即做一次设备绑定续期，让回调得到的无设备 Token 绑定到本设备
-    // （否则签到接口会返回 9074「当前参与用户太多」）；失败则使用原始 Token
+    // 回调得到的 userJwt 未绑定设备，直接用于签到会返回 1001「not able to authenticate」。
+    // 必须立即走设备绑定 ExchangeToken；失败则拒绝本次授权，提示重新扫码。
+    const bound = await REGISTRY.trae.refreshToken({
+      token: parsed.token,
+      refresh_token: parsed.refreshToken,
+      device_id: stored.device.device_id,
+      machine_id: stored.device.machine_id,
+      device_public_key: stored.device.device_public_key,
+      device_private_key: stored.device.device_private_key
+    });
+    token = bound.token;
+    refreshToken = bound.refresh_token;
+    if (bound.token_expires_at) expiresAt = Date.parse(bound.token_expires_at) || expiresAt;
+    // 在线校验：绑定后的 Token 必须能通过签到状态接口（code===0），否则视为授权失败
     try {
-      const bound = await REGISTRY.trae.refreshToken({
-        token: parsed.token,
-        refresh_token: parsed.refreshToken,
-        device_id: stored.device.device_id,
-        machine_id: stored.device.machine_id,
-        device_public_key: stored.device.device_public_key,
-        device_private_key: stored.device.device_private_key
+      const sreq = REGISTRY.trae.buildStatusRequest({
+        token, device_id: stored.device.device_id,
+        machine_id: stored.device.machine_id, uid: parsed.uid
       });
-      token = bound.token;
-      refreshToken = bound.refresh_token;
-      if (bound.token_expires_at) expiresAt = Date.parse(bound.token_expires_at) || expiresAt;
-    } catch (e) { /* 绑定失败不阻断，后续签到/调度会再尝试 */ }
+      const sres = await fetch(sreq.url, {
+        method: sreq.method,
+        headers: sreq.headers,
+        body: sreq.body,
+        signal: AbortSignal.timeout(10000)
+      });
+      const sbody = await sres.text();
+      const st = REGISTRY.trae.parseStatusResponse(sres.status, sbody);
+      if (st.authExpired || st.error) {
+        throw new Error(st.error || 'Token 在线校验失败');
+      }
+    } catch (e) {
+      throw new Error('Token 设备绑定成功但在线校验未通过：' + (e.message || String(e)));
+    }
     const out = {
       token,
       refresh_token: refreshToken,
@@ -524,6 +542,24 @@ router.post('/notifications/read-all', requireAuth, (req, res) => {
   res.redirect('/notifications');
 });
 
+// 用户批量删除自己选中的通知（必须放在 /:id/delete 之前，避免 :id 匹配 "delete"）
+router.post('/notifications/delete', requireAuth, (req, res) => {
+  const ids = idList(req.body.ids);
+  if (!ids.length) return res.redirect(back('/notifications', '请先选择要删除的通知', 'err'));
+  const placeholders = ids.map(() => '?').join(',');
+  // 仅删除属于当前用户的通知，避免越权
+  const r = db.prepare(`DELETE FROM notifications WHERE user_id = ? AND id IN (${placeholders})`).run(req.user.id, ...ids);
+  res.redirect(back('/notifications', `已删除 ${r.changes} 条通知`));
+});
+
+// 用户删除自己的单条通知
+router.post('/notifications/:id/delete', requireAuth, (req, res) => {
+  const n = db.prepare('SELECT id FROM notifications WHERE id = ? AND user_id = ?').get(req.params.id, req.user.id);
+  if (!n) return res.redirect(back('/notifications', '通知不存在', 'err'));
+  db.prepare('DELETE FROM notifications WHERE id = ?').run(n.id);
+  res.redirect(back('/notifications', '通知已删除'));
+});
+
 // ---------- 管理后台（仅管理员） ----------
 router.post('/admin/settings', requireAdmin, (req, res) => {
   const siteName = (req.body.site_name || '').trim() || 'AI 签到助手';
@@ -659,15 +695,7 @@ router.post('/admin/broadcasts/:id/delete', requireAdmin, (req, res) => {
 });
 
 // ---------- 通知记录管理（仅管理员，可删除任意通知，含欢迎通知等系统消息） ----------
-router.post('/admin/notifications/:id/delete', requireAdmin, (req, res) => {
-  const target = req.body.from === 'list' ? '/notifications' : '/admin/notifications';
-  const n = db.prepare('SELECT * FROM notifications WHERE id = ?').get(req.params.id);
-  if (!n) return res.redirect(back(target, '通知不存在', 'err'));
-  db.prepare('DELETE FROM notifications WHERE id = ?').run(n.id);
-  auditReq(req, 'notification_delete', `删除通知「${n.title}」（#${n.id}，用户 #${n.user_id}）`);
-  res.redirect(back(target, '通知已删除'));
-});
-
+// 批量删除必须放在 /:id/delete 之前，避免 :id 匹配 "delete"
 router.post('/admin/notifications/delete', requireAdmin, (req, res) => {
   const ids = idList(req.body.ids);
   if (!ids.length) return res.redirect(back('/admin/notifications', '请先选择要删除的通知', 'err'));
@@ -675,6 +703,15 @@ router.post('/admin/notifications/delete', requireAdmin, (req, res) => {
   const r = db.prepare(`DELETE FROM notifications WHERE id IN (${placeholders})`).run(...ids);
   auditReq(req, 'notification_delete', `批量删除通知 ${r.changes} 条`);
   res.redirect(back('/admin/notifications', `已删除 ${r.changes} 条通知`));
+});
+
+router.post('/admin/notifications/:id/delete', requireAdmin, (req, res) => {
+  const target = req.body.from === 'list' ? '/notifications' : '/admin/notifications';
+  const n = db.prepare('SELECT * FROM notifications WHERE id = ?').get(req.params.id);
+  if (!n) return res.redirect(back(target, '通知不存在', 'err'));
+  db.prepare('DELETE FROM notifications WHERE id = ?').run(n.id);
+  auditReq(req, 'notification_delete', `删除通知「${n.title}」（#${n.id}，用户 #${n.user_id}）`);
+  res.redirect(back(target, '通知已删除'));
 });
 
 module.exports = router;
